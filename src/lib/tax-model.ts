@@ -39,6 +39,13 @@ export interface Parametros {
   presuncaoIrpjServicos?: number;
   anexo: AnexoKey;
   fonteSimples: FonteSimples;
+  /** Quando true, a folha usada em encargos/despesas e reescalada por receitaBruta/vendas
+   * (quirk especifico de algumas planilhas-fonte com receita de servicos). Default: usa o FOPAG puro. */
+  folhaProporcionalReceita?: boolean;
+  /** Base usada para CMV e despesas operacionais. Default: receita bruta total. */
+  baseCustos?: "vendas";
+  /** Parcela extra de despesas operacionais como % do FOPAG (alem de pctDespesasOperacionais). */
+  pctDespesasFopag?: number;
 }
 
 export const PARAMETROS_PADRAO: Parametros = {
@@ -154,17 +161,18 @@ export function apurar(
   proLabore = 0,
   servicos = 0,
 ) {
+  const baseCustos = p.baseCustos === "vendas" ? vendas : rb;
   const baseNaoMono = rb * p.pctNaoMonofasico;
   const baseIcms = vendas * p.pctBcIcms;
-  const cmv = rb * p.pctCmv;
-  // Replica a planilha: a folha de pagamento usada aqui e reescalada por
-  // receitaBruta/vendas (nao pelo FOPAG puro). Para empresas so-de-vendas
-  // (rb === vendas) isso nao muda nada; para empresas com servicos, a
-  // planilha-fonte propaga o FOPAG proporcionalmente a receita total.
-  const folhaAjustada = vendas > 0 ? fopag * (rb / vendas) : fopag;
+  const cmv = baseCustos * p.pctCmv;
+  // Algumas planilhas-fonte reescalam a folha usada em encargos/despesas por
+  // receitaBruta/vendas (quirk visto em empresas com receita de servicos).
+  // Por padrao usa o FOPAG puro; so companies com folhaProporcionalReceita
+  // marcado precisam da reescala (ex.: ANAMI/ALTAVITA).
+  const folhaAjustada = p.folhaProporcionalReceita && vendas > 0 ? fopag * (rb / vendas) : fopag;
   const fopagExtra = fopag * (p.pctFopagAdicional ?? 0);
   const encargos = (folhaAjustada + fopagExtra) * p.pctEncargos + proLabore * INSS_PRO_LABORE;
-  const despesasOperacionais = rb * p.pctDespesasOperacionais;
+  const despesasOperacionais = baseCustos * p.pctDespesasOperacionais + fopag * (p.pctDespesasFopag ?? 0);
 
   const icms = baseIcms * p.aliqIcms;
   const pis = baseNaoMono * p.pisNaoCumulativo;
