@@ -69,7 +69,8 @@ export function PainelEmpresa({
   const diferenca = r.cargaPorRegime[regimeAtual] - r.cargaPorRegime[r.melhor];
 
   const economia = useMemo(() => {
-    const ordenado = CHAVES.map((k) => ({ chave: k, carga: r.cargaPorRegime[k] })).sort(
+    const chaves = r.simplesAplicavel ? CHAVES : (["lucroReal", "lucroPresumido"] as const);
+    const ordenado = chaves.map((k) => ({ chave: k, carga: r.cargaPorRegime[k] })).sort(
       (a, b) => a.carga - b.carga,
     );
     const vencedor = ordenado[0];
@@ -248,9 +249,14 @@ export function PainelEmpresa({
               regime={r.simples}
               vencedor={r.melhor === "simples"}
               receitaBruta={r.totais.receitaBruta}
-              nota={`Faixa de RBT12 de ${brl(r.simples.faixaDe)} a ${brl(
-                r.simples.faixaAte,
-              )} - aliquota efetiva de ${pct(r.simples.aliquotaEfetiva)} (Anexo ${params.anexo}).`}
+              naoAplicavel={!r.simplesAplicavel}
+              nota={
+                r.simplesAplicavel
+                  ? `Faixa de RBT12 de ${brl(r.simples.faixaDe)} a ${brl(
+                      r.simples.faixaAte,
+                    )} - aliquota efetiva de ${pct(r.simples.aliquotaEfetiva)} (Anexo ${params.anexo}).`
+                  : `Nao aplicavel: receita bruta acima do limite do Simples Nacional (${brl(4_800_000)}/ano).`
+              }
               economia={r.melhor === "simples" ? economia : undefined}
             />
           </div>

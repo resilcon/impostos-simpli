@@ -42,11 +42,18 @@ export interface Parametros {
   /** Quando true, a folha usada em encargos/despesas e reescalada por receitaBruta/vendas
    * (quirk especifico de algumas planilhas-fonte com receita de servicos). Default: usa o FOPAG puro. */
   folhaProporcionalReceita?: boolean;
+  /** Quando true, a folha usada no calculo de encargos do Lucro Presumido (apenas) e
+   * FOPAG * (vendas/receitaBruta) em vez do FOPAG pleno usado no Lucro Real (quirk visto
+   * em planilhas-fonte onde o Presumido escala os encargos so pela receita de vendas). */
+  folhaPresumidoProporcionalVendas?: boolean;
   /** Base usada para CMV e despesas operacionais. Default: receita bruta total. */
   baseCustos?: "vendas";
   /** Parcela extra de despesas operacionais como % do FOPAG (alem de pctDespesasOperacionais). */
   pctDespesasFopag?: number;
 }
+
+/** Teto de receita bruta anual (RBT12) para enquadramento no Simples Nacional (Lei Complementar 123). */
+export const SIMPLES_LIMITE_RECEITA = 4_800_000;
 
 export const PARAMETROS_PADRAO: Parametros = {
   pctNaoMonofasico: 0.35,
@@ -149,6 +156,9 @@ export interface Resultado {
   };
   melhor: "lucroReal" | "lucroPresumido" | "simples";
   cargaPorRegime: Record<"lucroReal" | "lucroPresumido" | "simples", number>;
+  /** false quando a receita bruta ultrapassa o teto do Simples Nacional (SIMPLES_LIMITE_RECEITA) —
+   * nesse caso o Simples nao concorre em `melhor`, so e exibido como referencia/nao aplicavel. */
+  simplesAplicavel: boolean;
 }
 
 export const INSS_PRO_LABORE = 0.2;
@@ -170,8 +180,11 @@ export function apurar(
   // Por padrao usa o FOPAG puro; so companies com folhaProporcionalReceita
   // marcado precisam da reescala (ex.: ANAMI/ALTAVITA).
   const folhaAjustada = p.folhaProporcionalReceita && vendas > 0 ? fopag * (rb / vendas) : fopag;
+  const folhaPresumido =
+    p.folhaPresumidoProporcionalVendas && rb > 0 ? fopag * (vendas / rb) : folhaAjustada;
   const fopagExtra = fopag * (p.pctFopagAdicional ?? 0);
   const encargos = (folhaAjustada + fopagExtra) * p.pctEncargos + proLabore * INSS_PRO_LABORE;
+  const encargosPresumido = (folhaPresumido + fopagExtra) * p.pctEncargos + proLabore * INSS_PRO_LABORE;
   const despesasOperacionais = baseCustos * p.pctDespesasOperacionais + fopag * (p.pctDespesasFopag ?? 0);
 
   const icms = baseIcms * p.aliqIcms;
@@ -202,7 +215,8 @@ export function apurar(
   const cofinsP = baseNaoMono * p.cofinsCumulativo;
   const receitaLiquidaP = rb - icms - pisP - cofinsP - ipi - iss + credIcms;
   const margemBrutaP = receitaLiquidaP - cmv;
-  const lucroContabilP = margemBrutaP - folhaAjustada - fopagExtra - encargos - despesasOperacionais;
+  const lucroContabilP =
+    margemBrutaP - folhaPresumido - fopagExtra - encargosPresumido - despesasOperacionais;
 
   const baseCsllP =
     vendas > 0
@@ -216,10 +230,10 @@ export function apurar(
     baseIrpjP > limiteAdicional ? (baseIrpjP - limiteAdicional) * p.aliqAdicionalIr : 0;
 
   const cargaPresumido =
-    icms - credIcms + pisP + cofinsP + ipi + iss + encargos + csllP + irpjP + adicionalP;
+    icms - credIcms + pisP + cofinsP + ipi + iss + encargosPresumido + csllP + irpjP + adicionalP;
 
   return {
-    cmv, encargos, fopagExtra, despesasOperacionais, icms, pis, cofins, ipi, iss,
+    cmv, encargos, encargosPresumido, fopagExtra, despesasOperacionais, icms, pis, cofins, ipi, iss,
     credIcms, credIpi, credPis, credCofins, creditos,
     receitaLiquida, margemBruta, lucroLiquido, csll, irpj, adicional, cargaReal,
     pisP, cofinsP, receitaLiquidaP, margemBrutaP, lucroContabilP,
@@ -237,7 +251,7 @@ export function montarResultado(
   const a = apurar(rb, t.vendas, fopag, p, t.proLabore, t.servicos);
 
   const {
-    cmv, encargos, fopagExtra, despesasOperacionais, icms, pis, cofins, ipi, iss,
+    cmv, encargos, encargosPresumido, fopagExtra, despesasOperacionais, icms, pis, cofins, ipi, iss,
     credIcms, credIpi, credPis, credCofins,
     receitaLiquida, margemBruta, lucroLiquido, csll, irpj, adicional, cargaReal,
     pisP, cofinsP, receitaLiquidaP, margemBrutaP, lucroContabilP,
@@ -260,9 +274,11 @@ export function montarResultado(
     lucroPresumido: cargaPresumido,
     simples: cargaSimples,
   };
-  const melhor = (Object.keys(cargaPorRegime) as (keyof typeof cargaPorRegime)[]).reduce((x, y) =>
-    cargaPorRegime[x] <= cargaPorRegime[y] ? x : y,
-  );
+  const simplesAplicavel = rb <= SIMPLES_LIMITE_RECEITA;
+  const chavesElegiveis = simplesAplicavel
+    ? (["lucroReal", "lucroPresumido", "simples"] as const)
+    : (["lucroReal", "lucroPresumido"] as const);
+  const melhor = chavesElegiveis.reduce((x, y) => (cargaPorRegime[x] <= cargaPorRegime[y] ? x : y));
 
   return {
     totais: t,
@@ -270,26 +286,14 @@ export function montarResultado(
       nome: "Lucro Real",
       carga: cargaReal,
       linhas: [
-        { rotulo: "Receita bruta", valor: rb, tipo: "base" },
-        { rotulo: "ICMS sobre vendas", valor: icms, tipo: "deducao" },
-        { rotulo: "PIS nao-cumulativo", valor: pis, tipo: "deducao" },
-        { rotulo: "COFINS nao-cumulativo", valor: cofins, tipo: "deducao" },
-        { rotulo: "IPI", valor: ipi, tipo: "deducao" },
-        { rotulo: "ISS", valor: iss, tipo: "deducao" },
-        { rotulo: "Credito de ICMS sobre compras", valor: credIcms, tipo: "credito" },
-        { rotulo: "Credito de PIS", valor: credPis, tipo: "credito" },
-        { rotulo: "Credito de COFINS", valor: credCofins, tipo: "credito" },
-        { rotulo: "Credito de IPI", valor: credIpi, tipo: "credito" },
-        { rotulo: "Receita liquida", valor: receitaLiquida, tipo: "subtotal" },
-        { rotulo: "Custo da mercadoria vendida (CMV)", valor: cmv, tipo: "deducao" },
-        { rotulo: "Margem bruta", valor: margemBruta, tipo: "subtotal" },
-        { rotulo: "Proporcionais (ferias e 13o)", valor: fopagExtra, tipo: "deducao" },
-        { rotulo: "Encargos sobre a folha", valor: encargos, tipo: "deducao" },
-        { rotulo: "Despesas operacionais", valor: despesasOperacionais, tipo: "deducao" },
-        { rotulo: "Lucro liquido (antes de IR/CSLL)", valor: lucroLiquido, tipo: "subtotal" },
-        { rotulo: "CSLL (9%)", valor: csll, tipo: "deducao" },
-        { rotulo: "IRPJ (15%)", valor: irpj, tipo: "deducao" },
-        { rotulo: "Adicional de IR (10%)", valor: adicional, tipo: "deducao" },
+        { rotulo: "PIS", valor: pis - credPis, tipo: "base" },
+        { rotulo: "COFINS", valor: cofins - credCofins, tipo: "base" },
+        { rotulo: "IPI", valor: ipi - credIpi, tipo: "base" },
+        { rotulo: "ISS", valor: iss, tipo: "base" },
+        { rotulo: "ICMS", valor: icms - credIcms, tipo: "base" },
+        { rotulo: "IRPJ", valor: irpj + adicional, tipo: "base" },
+        { rotulo: "CSLL", valor: csll, tipo: "base" },
+        { rotulo: "FOPAG (encargos)", valor: encargos, tipo: "base" },
       ],
       extras: [
         { rotulo: "Receita liquida", valor: receitaLiquida },
@@ -303,25 +307,14 @@ export function montarResultado(
       nome: "Lucro Presumido",
       carga: cargaPresumido,
       linhas: [
-        { rotulo: "Receita bruta", valor: rb, tipo: "base" },
-        { rotulo: "ICMS sobre vendas", valor: icms, tipo: "deducao" },
-        { rotulo: "PIS cumulativo", valor: pisP, tipo: "deducao" },
-        { rotulo: "COFINS cumulativo", valor: cofinsP, tipo: "deducao" },
-        { rotulo: "IPI", valor: ipi, tipo: "deducao" },
-        { rotulo: "ISS", valor: iss, tipo: "deducao" },
-        { rotulo: "Credito de ICMS sobre compras", valor: credIcms, tipo: "credito" },
-        { rotulo: "Receita liquida", valor: receitaLiquidaP, tipo: "subtotal" },
-        { rotulo: "Custo da mercadoria vendida (CMV)", valor: cmv, tipo: "deducao" },
-        { rotulo: "Margem bruta", valor: margemBrutaP, tipo: "subtotal" },
-        { rotulo: "Proporcionais (ferias e 13o)", valor: fopagExtra, tipo: "deducao" },
-        { rotulo: "Encargos sobre a folha", valor: encargos, tipo: "deducao" },
-        { rotulo: "Despesas operacionais", valor: despesasOperacionais, tipo: "deducao" },
-        { rotulo: "Lucro contabil estimado", valor: lucroContabilP, tipo: "subtotal" },
-        { rotulo: "Base presumida CSLL (12%)", valor: baseCsllP, tipo: "base" },
-        { rotulo: "CSLL (9% sobre presuncao)", valor: csllP, tipo: "deducao" },
-        { rotulo: "Base presumida IRPJ (8%)", valor: baseIrpjP, tipo: "base" },
-        { rotulo: "IRPJ (15% sobre presuncao)", valor: irpjP, tipo: "deducao" },
-        { rotulo: "Adicional de IR (10%)", valor: adicionalP, tipo: "deducao" },
+        { rotulo: "PIS", valor: pisP, tipo: "base" },
+        { rotulo: "COFINS", valor: cofinsP, tipo: "base" },
+        { rotulo: "IPI", valor: ipi - credIpi, tipo: "base" },
+        { rotulo: "ISS", valor: iss, tipo: "base" },
+        { rotulo: "ICMS", valor: icms - credIcms, tipo: "base" },
+        { rotulo: "IRPJ", valor: irpjP + adicionalP, tipo: "base" },
+        { rotulo: "CSLL", valor: csllP, tipo: "base" },
+        { rotulo: "FOPAG (encargos)", valor: encargosPresumido, tipo: "base" },
       ],
       extras: [
         { rotulo: "Base presumida IRPJ (8%)", valor: baseIrpjP },
@@ -341,12 +334,12 @@ export function montarResultado(
       dasDevido,
       dasPago,
       linhas: simplesPelaTabela
-        ? [{ rotulo: "DAS pela aliquota efetiva do Anexo", valor: dasTabela }]
+        ? [{ rotulo: "DAS pela aliquota efetiva do Anexo", valor: dasTabela, tipo: "base" as const }]
         : [
-            { rotulo: "Referencia: DAS pela tabela do Anexo (informativo)", valor: dasTabela },
-            { rotulo: "DAS devido informado", valor: dasInformado },
-            { rotulo: "DAS efetivamente pago", valor: dasPago },
-            { rotulo: "Diferenca (pago menos devido)", valor: dasPago - dasDevido },
+            { rotulo: "Referencia: DAS pela tabela do Anexo (informativo)", valor: dasTabela, tipo: "base" as const },
+            { rotulo: "DAS devido informado", valor: dasInformado, tipo: "base" as const },
+            { rotulo: "DAS efetivamente pago", valor: dasPago, tipo: "base" as const },
+            { rotulo: "Diferenca (pago menos devido)", valor: dasPago - dasDevido, tipo: "base" as const },
           ],
       extras: [
         { rotulo: "Aliquota efetiva da faixa", valor: faixa.aliquota, formato: "percentual" },
@@ -356,6 +349,7 @@ export function montarResultado(
     },
     melhor,
     cargaPorRegime,
+    simplesAplicavel,
   };
 }
 
